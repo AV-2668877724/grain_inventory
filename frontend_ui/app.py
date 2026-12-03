@@ -6,14 +6,23 @@ import os
 import time
 from xml.sax.saxutils import escape as xml_escape
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import altair as alt
 import pandas as pd
 import requests
 import streamlit as st
+from dotenv import load_dotenv
 
-API = os.getenv("API_URL", "http://localhost:8000")
-st.set_page_config(page_title="Grain Store", page_icon="🌾", layout="wide")
+HERE = Path(__file__).resolve().parent
+load_dotenv(HERE.parent / ".env")  # project/.env
+load_dotenv(HERE / ".env")         # or frontend/.env (optional)
+
+API = os.getenv("API_URL", "http://localhost:5000/api").rstrip("/")
+SHOP_NAME = os.getenv("SHOP_NAME", "Grain Store")
+SHOP_ADDRESS = os.getenv("SHOP_ADDRESS", "")
+SHOP_PHONE = os.getenv("SHOP_PHONE", "")
+st.set_page_config(page_title=SHOP_NAME, page_icon="🌾", layout="wide")
 
 
 # ---------------------------------------------------------------- talk to the API
@@ -91,7 +100,7 @@ def logout():
 
 # ---------------------------------------------------------------- login
 if "user" not in st.session_state:
-    st.title("🌾 Grain Store")
+    st.title(f"🌾 {SHOP_NAME}")
     with st.form("login"):
         username = st.text_input("Username")
         password = st.text_input("Password", type="password")
@@ -110,7 +119,7 @@ is_owner = user["role"] == "owner"
 
 # ---------------------------------------------------------------- top bar
 left, right = st.columns([3, 2], vertical_alignment="center")
-left.markdown("## 🌾 Grain Store")
+left.markdown(f"## 🌾 {SHOP_NAME}")
 with right:
     u1, u2 = st.columns([2, 1], vertical_alignment="center")
     u1.markdown(f"👤 **{user['username']}** ({user['role']})")
@@ -208,7 +217,7 @@ def make_pdf(b):
         ("FONTSIZE", (0, last), (-1, last), 11), ("BOTTOMPADDING", (0, 0), (-1, -1), 5), ("TOPPADDING", (0, 0), (-1, -1), 5),
     ]))
     doc.build([
-        Paragraph("Grain Store", title), Paragraph("Tax invoice / cash bill", centre), Spacer(1, 12),
+        Paragraph(esc(SHOP_NAME), title), Paragraph(esc(" · ".join(x for x in (SHOP_ADDRESS, SHOP_PHONE) if x) or "Cash bill"), centre), Spacer(1, 12),
         Paragraph(f"<b>Bill no:</b> {b['bill_id']} &nbsp;&nbsp; <b>Date:</b> {esc(b['date'])}", base),
         Paragraph(f"<b>Customer:</b> {esc(b['customer'])} &nbsp;&nbsp; <b>Cashier:</b> {esc(b['cashier'])}", base),
         Spacer(1, 12), t, Spacer(1, 18), Paragraph("Thank you! Visit again.", centre),
@@ -217,6 +226,7 @@ def make_pdf(b):
 
 
 def receipt_html(b):
+    shop_sub = "".join(f"<div class='s'>{html.escape(x)}</div>" for x in (SHOP_ADDRESS, SHOP_PHONE) if x)
     rows = "".join(f"<tr><td>{i}</td><td>{html.escape(it['name'])}</td><td class='r'>{it['qty']:g}</td>"
                    f"<td class='r'>{it['price']:g}</td><td class='r'>{it['amount']:,.2f}</td></tr>" for i, it in enumerate(b["items"], 1))
     return f"""
@@ -228,7 +238,7 @@ def receipt_html(b):
 .rc th{{text-align:left;border-bottom:1px solid #333;padding:3px 2px;font-size:.82rem}} .rc td{{padding:3px 2px}} .r{{text-align:right}}
 .rc .t td{{font-weight:700;font-size:1.1rem;border-top:1px solid #333;padding-top:6px}}
 </style>
-<div class='rc'><h3>🌾 Grain Store</h3><div class='s'>Bill #{b['bill_id']} · {b['date']}</div><hr>
+<div class='rc'><h3>🌾 {html.escape(SHOP_NAME)}</h3>{shop_sub}<div class='s'>Bill #{b['bill_id']} · {b['date']}</div><hr>
 <div><b>Customer:</b> {html.escape(b['customer'])}</div><div><b>Cashier:</b> {html.escape(b['cashier'])}</div><hr>
 <table><tr><th>#</th><th>Item</th><th class='r'>Kg</th><th class='r'>Rate</th><th class='r'>Amount</th></tr>{rows}
 <tr class='t'><td colspan='4' class='r'>TOTAL</td><td class='r'>₹{b['total']:,.2f}</td></tr></table>
