@@ -1,7 +1,8 @@
 """FastAPI backend - the whole API in one file.
 
-Run:  cd backend && uvicorn main:app --reload
-Docs: http://localhost:8000/docs   (FastAPI makes a test page automatically)
+Settings come from the .env file in the project folder (DB_*, API_HOST, API_PORT, TOKEN_HOURS).
+Run:  cd backend && python main.py
+Docs: http://localhost:5000/api/docs   (FastAPI makes a test page automatically)
 """
 import hashlib
 import logging
@@ -9,24 +10,36 @@ import os
 import secrets
 import time
 from datetime import date, timedelta
+from pathlib import Path
 
 import mysql.connector
 from mysql.connector import pooling
-from fastapi import Depends, FastAPI, Header, HTTPException
+from dotenv import load_dotenv
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------- settings + log
+HERE = Path(__file__).resolve().parent
+load_dotenv(HERE.parent / ".env")  # project/.env
+load_dotenv(HERE / ".env")         # or backend/.env (optional)
+
 DB = dict(
     host=os.getenv("DB_HOST", "localhost"),
+    port=int(os.getenv("DB_PORT", "3306")),
     user=os.getenv("DB_USER", "root"),
     password=os.getenv("DB_PASSWORD", "root"),
     database=os.getenv("DB_NAME", "grain_store"),
 )
-logging.basicConfig(filename="app.log", level=logging.INFO, format="%(asctime)s  %(levelname)s  %(message)s")
+API_HOST = os.getenv("API_HOST", "0.0.0.0")
+API_PORT = int(os.getenv("API_PORT", "5000"))
+TOKEN_SECONDS = int(float(os.getenv("TOKEN_HOURS", "12")) * 3600)  # how long a login stays valid
+
+logging.basicConfig(filename=HERE / "app.log", level=logging.INFO, format="%(asctime)s  %(levelname)s  %(message)s")
 log = logging.getLogger("grain")
 
-app = FastAPI(title="Grain Store API")
-SESSIONS = {}  # token -> {"id":..., "username":..., "role":...}   (kept in memory; restart = log in again)
+app = FastAPI(title="Grain Store API", docs_url="/api/docs", openapi_url="/api/openapi.json")
+api = APIRouter(prefix="/api")  # every route lives under /api, matching API_URL=http://localhost:5000/api
+SESSIONS = {}  # token -> {"id","username","role","expires"}   (kept in memory; restart = log in again)
 
 
 POOL = None
@@ -71,6 +84,9 @@ def current_user(x_token: str = Header(default="")):
     user = SESSIONS.get(x_token)
     if not user:
         raise HTTPException(401, "Please log in again.")
+    if user["expires"] < time.time():  # login older than TOKEN_HOURS
+        SESSIONS.pop(x_token, None)
+        raise HTTPException(401, "Your session expired. Please log in again.")
     return user
 
 
@@ -85,7 +101,7 @@ class Login(BaseModel):
     password: str
 
 
-@app.post("/login")
+@api.post("/login")
 def login(data: Login):
     hashed = hashlib.sha256(data.password.encode()).hexdigest()
     rows = run("SELECT id, username, role FROM users WHERE username=%s AND password=%s", (data.username, hashed))
@@ -93,7 +109,7 @@ def login(data: Login):
         log.warning("failed login for %s", data.username)
         raise HTTPException(401, "Wrong username or password.")
     token = secrets.token_hex(16)
-    SESSIONS[token] = rows[0]
+    SESSIONS[token] = {**rows[0], "expires": time.time() + TOKEN_SECONDS}
     log.info("login: %s (%s)", rows[0]["username"], rows[0]["role"])
     return {"token": token, "user": rows[0]}
 
@@ -106,18 +122,18 @@ class NewProduct(BaseModel):
     stock: float = Field(ge=0)
 
 
-@app.get("/products/version")
+@api.get("/products/version")
 def products_version(user=Depends(current_user)):
     """Tiny call the cashier screen repeats every few seconds to learn whether products/prices changed."""
     return {"version": PRODUCTS_VERSION}
 
 
-@app.get("/products")
+@api.get("/products")
 def products(user=Depends(current_user)):
     return run("SELECT * FROM products ORDER BY name")
 
 
-@app.post("/products")
+@api.post("/products")
 def add_product(p: NewProduct, user=Depends(owner_only)):
     try:
         pid = run("INSERT INTO products (name, category, price, stock) VALUES (%s,%s,%s,%s)",
@@ -133,7 +149,7 @@ class Restock(BaseModel):
     qty: float = Field(gt=0)
 
 
-@app.post("/products/{pid}/restock")
+@api.post("/products/{pid}/restock")
 def restock(pid: int, r: Restock, user=Depends(owner_only)):
     run("UPDATE products SET stock = stock + %s WHERE id=%s", (r.qty, pid))
     bump()
@@ -145,7 +161,7 @@ class NewPrice(BaseModel):
     price: float = Field(gt=0)
 
 
-@app.put("/products/{pid}/price")
+@api.put("/products/{pid}/price")
 def change_price(pid: int, body: NewPrice, user=Depends(owner_only)):
     """Owner changes a price. Takes effect at once; old bills keep the price they were sold at."""
     old = run("SELECT name, price FROM products WHERE id=%s", (pid,))
@@ -169,7 +185,7 @@ class NewBill(BaseModel):
     items: list[Item] = Field(min_length=1)
 
 
-@app.post("/bills")
+@api.post("/bills")
 def create_bill(bill: NewBill, user=Depends(current_user)):
     """Checks stock, saves the bill and reduces the stock - all or nothing."""
     conn = get_conn()
@@ -210,7 +226,7 @@ def create_bill(bill: NewBill, user=Depends(current_user)):
             "items": [{"name": n, "qty": q, "price": pr, "amount": a} for _, n, q, pr, a in lines]}
 
 
-@app.get("/bills")
+@api.get("/bills")
 def bills(user=Depends(owner_only)):
     return run("""SELECT b.id, b.bill_date, b.customer_name, b.total, u.username AS cashier
                   FROM bills b JOIN users u ON u.id = b.cashier_id ORDER BY b.id DESC LIMIT 200""")
@@ -237,7 +253,7 @@ def sales_summary(start, end):
     return row
 
 
-@app.get("/analytics")
+@api.get("/analytics")
 def analytics(start: date | None = None, end: date | None = None, user=Depends(owner_only)):
     """Everything the dashboard shows, for the chosen dates (?start=2026-11-01&end=2026-11-30). No dates = all time."""
     if start and end and start > end:
@@ -265,3 +281,12 @@ def analytics(start: date | None = None, end: date | None = None, user=Depends(o
     low = run("SELECT name, stock FROM products WHERE stock < 20 ORDER BY stock")
     return {"summary": sales_summary(start, end), "previous": previous, "daily": daily, "by_hour": by_hour,
             "top_products": top, "by_category": category, "low_stock": low}
+
+
+app.include_router(api)  # keep this after all the routes above
+
+
+if __name__ == "__main__":
+    import uvicorn
+    print(f"Grain Store API on http://{API_HOST}:{API_PORT}/api   (test page: /api/docs)")
+    uvicorn.run(app, host=API_HOST, port=API_PORT)
