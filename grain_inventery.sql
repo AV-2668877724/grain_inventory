@@ -1,9 +1,10 @@
--- Grain Store mini project - database schema (4 tables)
+-- Grain Store mini project - database schema (5 tables + audit triggers)
 -- Run once:  mysql -u root -p < schema.sql
-DROP DATABASE IF EXISTS grain_store;
+
 CREATE DATABASE IF NOT EXISTS grain_store;
 USE grain_store;
 
+DROP TABLE IF EXISTS audit_log;
 DROP TABLE IF EXISTS bill_items;
 DROP TABLE IF EXISTS bills;
 DROP TABLE IF EXISTS products;
@@ -61,3 +62,63 @@ INSERT INTO products (name, category, price, stock) VALUES
  ('Moong Dal',     'Pulses', 120,  90),
  ('Chana Dal',     'Pulses',  95,  15),
  ('Sugar',         'Others',  45, 180);
+
+-- ============================================================ audit log (written by triggers)
+
+CREATE TABLE audit_log (
+    id        INT AUTO_INCREMENT PRIMARY KEY,
+    log_time  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    username  VARCHAR(50)  NOT NULL,        -- who did it (the backend tells MySQL via @app_user)
+    action    VARCHAR(30)  NOT NULL,        -- ADD_PRODUCT, PRICE_CHANGE, RESTOCK, CREATE_BILL, LOW_STOCK, LOGIN ...
+    details   VARCHAR(255) NOT NULL,
+    INDEX (log_time), INDEX (username), INDEX (action)
+);
+
+DELIMITER $$
+
+-- a product is added
+CREATE TRIGGER trg_product_added AFTER INSERT ON products FOR EACH ROW
+BEGIN
+    INSERT INTO audit_log (username, action, details)
+    VALUES (COALESCE(@app_user, 'system'), 'ADD_PRODUCT',
+            CONCAT(NEW.name, ' (', NEW.category, ') - Rs.', NEW.price, '/kg, stock ', NEW.stock, ' kg'));
+END$$
+
+-- price changed / stock added / stock getting low
+CREATE TRIGGER trg_product_changed AFTER UPDATE ON products FOR EACH ROW
+BEGIN
+    IF NEW.price <> OLD.price THEN
+        INSERT INTO audit_log (username, action, details)
+        VALUES (COALESCE(@app_user, 'system'), 'PRICE_CHANGE', CONCAT(NEW.name, ': Rs.', OLD.price, ' -> Rs.', NEW.price));
+    END IF;
+    IF NEW.stock > OLD.stock THEN
+        INSERT INTO audit_log (username, action, details)
+        VALUES (COALESCE(@app_user, 'system'), 'RESTOCK',
+                CONCAT(NEW.name, ': +', (NEW.stock - OLD.stock), ' kg (now ', NEW.stock, ' kg)'));
+    END IF;
+    IF NEW.stock < 20 AND OLD.stock >= 20 THEN
+        INSERT INTO audit_log (username, action, details)
+        VALUES (COALESCE(@app_user, 'system'), 'LOW_STOCK', CONCAT(NEW.name, ' fell below 20 kg (', NEW.stock, ' kg left)'));
+    END IF;
+END$$
+
+-- a bill is issued
+CREATE TRIGGER trg_bill_created AFTER INSERT ON bills FOR EACH ROW
+BEGIN
+    INSERT INTO audit_log (username, action, details)
+    VALUES (COALESCE(@app_user, 'system'), 'CREATE_BILL',
+            CONCAT('Bill #', NEW.id, ' for ', NEW.customer_name, ', total Rs.', NEW.total));
+END$$
+
+-- nobody (not even the owner) can edit or delete the log
+CREATE TRIGGER trg_audit_no_update BEFORE UPDATE ON audit_log FOR EACH ROW
+BEGIN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'The audit log cannot be changed.';
+END$$
+
+CREATE TRIGGER trg_audit_no_delete BEFORE DELETE ON audit_log FOR EACH ROW
+BEGIN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'The audit log cannot be deleted.';
+END$$
+
+DELIMITER ;
