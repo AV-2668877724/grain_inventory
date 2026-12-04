@@ -63,11 +63,16 @@ def get_conn():
         raise HTTPException(503, "Cannot reach the database. Is MySQL running?")
 
 
-def run(sql, params=(), many=False):
-    """Run one SQL query. SELECT returns a list of dicts, other queries return the new id."""
+def run(sql, params=(), who=None):
+    """Run one SQL query. SELECT returns a list of dicts, other queries return the new id.
+
+    `who` = the logged-in username. For changes we tell MySQL who is acting (@app_user), and the
+    triggers in schema.sql use it to write the audit_log row."""
     conn = get_conn()
     try:
         cur = conn.cursor(dictionary=True)
+        if not sql.strip().upper().startswith("SELECT"):
+            cur.execute("SET @app_user = %s", (who,))
         cur.execute(sql, params)
         if sql.strip().upper().startswith("SELECT"):
             rows = cur.fetchall()
@@ -77,6 +82,11 @@ def run(sql, params=(), many=False):
         return cur.lastrowid
     finally:
         conn.close()
+
+
+def audit(username, action, details):
+    """Logins are not a table change, so a trigger cannot see them: the backend writes those audit rows itself."""
+    run("INSERT INTO audit_log (username, action, details) VALUES (%s,%s,%s)", (username[:50], action, details[:255]), who=username)
 
 
 # ---------------------------------------------------------------- login + roles
@@ -107,10 +117,11 @@ def login(data: Login):
     rows = run("SELECT id, username, role FROM users WHERE username=%s AND password=%s", (data.username, hashed))
     if not rows:
         log.warning("failed login for %s", data.username)
+        audit(data.username or "?", "LOGIN_FAILED", "wrong username or password")
         raise HTTPException(401, "Wrong username or password.")
     token = secrets.token_hex(16)
     SESSIONS[token] = {**rows[0], "expires": time.time() + TOKEN_SECONDS}
-    log.info("login: %s (%s)", rows[0]["username"], rows[0]["role"])
+    audit(rows[0]["username"], "LOGIN", f"signed in as {rows[0]['role']}")
     return {"token": token, "user": rows[0]}
 
 
@@ -137,11 +148,10 @@ def products(user=Depends(current_user)):
 def add_product(p: NewProduct, user=Depends(owner_only)):
     try:
         pid = run("INSERT INTO products (name, category, price, stock) VALUES (%s,%s,%s,%s)",
-                  (p.name.strip(), p.category.strip(), p.price, p.stock))
+                  (p.name.strip(), p.category.strip(), p.price, p.stock), who=user["username"])
     except mysql.connector.IntegrityError:
         raise HTTPException(400, "A product with this name already exists.")
     bump()
-    log.info("%s added product %s", user["username"], p.name)
     return {"id": pid}
 
 
@@ -151,9 +161,8 @@ class Restock(BaseModel):
 
 @api.post("/products/{pid}/restock")
 def restock(pid: int, r: Restock, user=Depends(owner_only)):
-    run("UPDATE products SET stock = stock + %s WHERE id=%s", (r.qty, pid))
+    run("UPDATE products SET stock = stock + %s WHERE id=%s", (r.qty, pid), who=user["username"])
     bump()
-    log.info("%s restocked product %s by %s", user["username"], pid, r.qty)
     return {"ok": True}
 
 
@@ -167,9 +176,8 @@ def change_price(pid: int, body: NewPrice, user=Depends(owner_only)):
     old = run("SELECT name, price FROM products WHERE id=%s", (pid,))
     if not old:
         raise HTTPException(404, "Product not found.")
-    run("UPDATE products SET price=%s WHERE id=%s", (body.price, pid))
+    run("UPDATE products SET price=%s WHERE id=%s", (body.price, pid), who=user["username"])
     bump()
-    log.info("%s changed price of %s from %s to %s", user["username"], old[0]["name"], old[0]["price"], body.price)
     return {"ok": True, "name": old[0]["name"], "old": old[0]["price"], "new": body.price}
 
 
@@ -191,6 +199,7 @@ def create_bill(bill: NewBill, user=Depends(current_user)):
     conn = get_conn()
     try:
         cur = conn.cursor(dictionary=True)
+        cur.execute("SET @app_user = %s", (user["username"],))  # the bill trigger records who made it
         lines, total = [], 0.0
         for it in bill.items:
             cur.execute("SELECT id, name, price, stock FROM products WHERE id=%s FOR UPDATE", (it.product_id,))
@@ -221,7 +230,6 @@ def create_bill(bill: NewBill, user=Depends(current_user)):
         raise HTTPException(500, "Could not save the bill. Nothing was changed.")
     finally:
         conn.close()
-    log.info("bill %s Rs.%.2f by %s", bill_id, total, user["username"])
     return {"bill_id": bill_id, "total": round(total, 2),
             "items": [{"name": n, "qty": q, "price": pr, "amount": a} for _, n, q, pr, a in lines]}
 
@@ -281,6 +289,13 @@ def analytics(start: date | None = None, end: date | None = None, user=Depends(o
     low = run("SELECT name, stock FROM products WHERE stock < 20 ORDER BY stock")
     return {"summary": sales_summary(start, end), "previous": previous, "daily": daily, "by_hour": by_hour,
             "top_products": top, "by_category": category, "low_stock": low}
+
+
+@api.get("/audit")
+def audit_log(limit: int = 500, user=Depends(owner_only)):
+    """Newest first. Rows are written by the database triggers (see schema.sql)."""
+    limit = max(1, min(limit, 2000))
+    return run("SELECT id, log_time, username, action, details FROM audit_log ORDER BY id DESC LIMIT %s", (limit,))
 
 
 app.include_router(api)  # keep this after all the routes above
