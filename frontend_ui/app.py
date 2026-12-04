@@ -125,7 +125,7 @@ with right:
     u1.markdown(f"👤 **{user['username']}** ({user['role']})")
     u2.button("Log out", on_click=logout)
 
-pages = ["Billing", "Dashboard", "Products", "Bills"] if is_owner else ["Billing"]
+pages = ["Billing", "Dashboard", "Products", "Bills", "Activity log"] if is_owner else ["Billing"]
 page = st.radio("Menu", pages, horizontal=True, label_visibility="collapsed") if is_owner else "Billing"
 st.divider()
 
@@ -645,6 +645,44 @@ def products_page():
                 st.error(msg)
 
 
+# ---------------------------------------------------------------- Activity log (owner)
+ACTIONS = {"LOGIN": "🔐 Login", "LOGIN_FAILED": "⚠️ Failed login", "CREATE_BILL": "🧾 Bill issued", "ADD_PRODUCT": "🆕 New product",
+           "PRICE_CHANGE": "💲 Price change", "RESTOCK": "📦 Restock", "LOW_STOCK": "🔔 Low stock"}
+
+
+def activity_page():
+    """Everything people did, written by the database triggers (cannot be edited or deleted, even by the owner)."""
+    t1, t2 = st.columns([6, 1], vertical_alignment="center")
+    t1.caption("Every login, bill, price change, restock and new product is recorded automatically by the database, with who did it and when.")
+    t2.button("🔄 Refresh", key="refresh_log", on_click=st.cache_data.clear, width="stretch")
+    ph = st.empty()
+    ph.markdown(skeleton(0, 1, 360), unsafe_allow_html=True)
+    ok, rows = call("GET", "/audit?limit=1000")
+    ph.empty()
+    if not ok:
+        return st.error(rows)
+    if not rows:
+        return st.info("Nothing recorded yet.")
+    df = pd.DataFrame(rows)
+    df["log_time"] = pd.to_datetime(df["log_time"])
+    df["What"] = df["action"].map(ACTIONS).fillna(df["action"])
+
+    f1, f2, f3 = st.columns([1.2, 1.6, 2])
+    who = f1.selectbox("Who", ["Everyone"] + sorted(df.username.unique()))
+    what = f2.multiselect("What", list(ACTIONS.values()), placeholder="All actions")
+    text = f3.text_input("Search details", placeholder="e.g. Wheat, Bill #12")
+    if who != "Everyone":
+        df = df[df.username == who]
+    if what:
+        df = df[df.What.isin(what)]
+    if text.strip():
+        df = df[df.details.str.contains(text.strip(), case=False, regex=False)]
+
+    st.caption(f"Showing {len(df)} record(s), newest first.")
+    shown = pd.DataFrame({"When": df.log_time.dt.strftime("%d %b %Y, %I:%M:%S %p"), "Who": df.username, "What": df.What, "Details": df.details})
+    st.dataframe(shown, hide_index=True, width="stretch", height=520)
+
+
 # ---------------------------------------------------------------- Bills (owner)
 def bills_page():
     ph = st.empty()
@@ -661,4 +699,4 @@ def bills_page():
 
 if page == "Billing":
     watch_changes()
-{"Billing": billing_page, "Dashboard": dashboard_page, "Products": products_page, "Bills": bills_page}[page]()
+{"Billing": billing_page, "Dashboard": dashboard_page, "Products": products_page, "Bills": bills_page, "Activity log": activity_page}[page]()
