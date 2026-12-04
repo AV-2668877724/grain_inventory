@@ -523,12 +523,21 @@ def dashboard_page():
     with c1:
         st.subheader("🏆 Which products earn the most?")
         t = pd.DataFrame(a["top_products"])
+        is_dark = getattr(getattr(st.context, "theme", None), "type", None) == "dark"
+        label_color = "#ffffff" if is_dark else "#000000"
+
         bars = alt.Chart(t).mark_bar(color=GREEN, cornerRadiusEnd=4).encode(
             y=alt.Y("name:N", sort="-x", title=None, axis=alt.Axis(labelLimit=200)),
             x=alt.X("revenue:Q", title="Total sales (₹)", scale=alt.Scale(domain=[0, float(t.revenue.max()) * 1.25])),
-            tooltip=[alt.Tooltip("name:N", title="Product"), alt.Tooltip("revenue:Q", title="Sales ₹", format=",.0f"),
-                     alt.Tooltip("kg_sold:Q", title="Kg sold", format=",.1f")])
-        labels = bars.mark_text(align="left", dx=5).encode(text=alt.Text("revenue:Q", format=",.0f"))
+            tooltip=[
+                alt.Tooltip("name:N", title="Product"),
+                alt.Tooltip("revenue:Q", title="Sales ₹", format=",.0f"),
+                alt.Tooltip("kg_sold:Q", title="Kg sold", format=",.1f"),
+            ],
+        )
+        labels = bars.mark_text(align="left", dx=5, color=label_color).encode(
+            text=alt.Text("revenue:Q", format=",.0f")
+        )
         st.altair_chart((bars + labels).properties(height=max(120, 36 * len(t) + 40)), width="stretch")
         st.caption("Products ranked by money earned in this period.")
 
